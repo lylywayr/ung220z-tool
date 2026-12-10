@@ -112,8 +112,11 @@ jobs:
           git config user.name  'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
-          git fetch --prune --prune-tags --force --tags upstream \
-            '+refs/heads/*:refs/remotes/upstream/*'
+          # 注意：显式 heads refspec + --tags 组合会让 --prune-tags 失效（实测），
+          # 所以这里用显式 tags refspec 来做标签镜像与清理。
+          git fetch --prune --prune-tags --force upstream \
+            '+refs/heads/*:refs/remotes/upstream/*' \
+            '+refs/tags/*:refs/tags/*'
           echo "== 上游分支 =="
           git for-each-ref --format='%(refname:short) %(objectname:short)' refs/remotes/upstream/
 
@@ -271,7 +274,7 @@ jobs:
               echo "- 结论：**上游已不存在，已停止同步**"
             elif [ '${{ steps.diff.outputs.has_update }}' = 'false' ]; then
               echo "- 结论：**无更新，未同步**"
-              echo "- 默认分支：\`${{ steps.diff.outputs.local }}\`（与上游一致）"
+              echo "- 默认分支：\`${{ steps.diff.outputs.local }}\`（已包含上游全部提交，落后 0）"
             elif [ '${{ steps.diff.outputs.has_update }}' = 'true' ]; then
               echo "- 结论：**已同步**"
               echo "- 同步前：\`${{ steps.diff.outputs.local }}\`"

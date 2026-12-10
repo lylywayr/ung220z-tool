@@ -123,7 +123,11 @@ jobs:
         id: diff
         run: |
           set -euo pipefail
-          B='${{ steps.upstream.outputs.branch }}'
+          B='${{ steps.upstream.outputs.default_branch }}'
+          if [ -z "$B" ]; then
+            echo "::error::未取得上游默认分支，终止。"
+            exit 1
+          fi
 
           LOCAL=$(git rev-parse HEAD)
           REMOTE=$(git rev-parse "upstream/$B")
@@ -184,7 +188,7 @@ jobs:
         if: steps.upstream.outputs.gone != 'true' && steps.diff.outputs.has_update == 'true'
         run: |
           set -euo pipefail
-          B='${{ steps.upstream.outputs.branch }}'
+          B='${{ steps.upstream.outputs.default_branch }}'
           FORCE='${{ inputs.force_mirror }}'
           SHORT=$(git rev-parse --short "upstream/$B")
           WF=".github/workflows/${WORKFLOW_FILE}"
@@ -225,7 +229,7 @@ jobs:
         if: steps.upstream.outputs.gone != 'true' && steps.diff.outputs.has_update == 'true'
         run: |
           set -euo pipefail
-          B='${{ steps.upstream.outputs.branch }}'
+          B='${{ steps.upstream.outputs.default_branch }}'
           git push origin "HEAD:refs/heads/$B"
           echo "已推送 $B -> $(git rev-parse --short HEAD)"
 
@@ -233,7 +237,7 @@ jobs:
         if: steps.upstream.outputs.gone != 'true' && steps.diff.outputs.has_update == 'true'
         run: |
           set -euo pipefail
-          B='${{ steps.upstream.outputs.branch }}'
+          B='${{ steps.upstream.outputs.default_branch }}'
           git for-each-ref --format='%(refname:short)' refs/remotes/upstream/ \
             | sed 's#^upstream/##' \
             | while read -r br; do

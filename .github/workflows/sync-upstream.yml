@@ -1,0 +1,280 @@
+# 每日同步上游仓库
+#
+# 行为：
+#   1. 每天定时跑一次（UTC 20:00 = 北京时间次日 04:00），也可手动触发。
+#   2. 先用 GitHub API 查上游是否存在：
+#        - 404（删库/改名且不可达）→ 写入 Summary，并自动停用本工作流，后续不再同步；
+#        - 其他非 200（限流/5xx）→ 直接失败，绝不误判成删库。
+#   3. 拉取上游后判断是否有更新：
+#        - 默认分支落后于上游、有新提交 → 同步；
+#        - 其他上游分支与 fork 不一致 → 同步；
+#        - 标签新增/移动/被删 → 同步；
+#        - 全部一致 → 直接结束，不产生任何提交、不推送。
+#   4. 默认分支用 merge 同步（保留 fork 侧的工作流文件），其他分支与标签按上游镜像。
+#   5. 上游删库后的恢复方式：改 UPSTREAM_REPO，然后到 Actions 页面把本工作流重新 Enable。
+
+name: Sync Upstream
+
+on:
+  schedule:
+    # 每天 UTC 20:00 = 北京时间次日 04:00
+    - cron: '0 20 * * *'
+  workflow_dispatch:
+    inputs:
+      force_mirror:
+        description: '把默认分支硬重置为上游状态（会丢弃 fork 侧独有提交）'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: Hut-hzf/ung220z-tool
+  WORKFLOW_FILE: sync-upstream.yml
+
+jobs:
+  sync:
+    name: 同步上游
+    runs-on: ubuntu-latest
+    steps:
+      # ---------- 1. 上游是否还在 ----------
+      - name: 查询上游仓库状态
+        id: upstream
+        run: |
+          set -uo pipefail
+          url="https://api.github.com/repos/${UPSTREAM_REPO}"
+          code=$(curl -sSL -o upstream.json -w '%{http_code}' \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H 'Accept: application/vnd.github+json' \
+            -H 'User-Agent: sync-upstream-workflow' \
+            "$url" || echo "000")
+          echo "HTTP $code <- $url"
+
+          if [ "$code" = "404" ]; then
+            echo "gone=true" >> "$GITHUB_OUTPUT"
+            echo "default_branch=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$code" != "200" ]; then
+            echo "::error::查询上游失败（HTTP $code）。为避免把接口故障误判成删库，本次不做任何同步。"
+            cat upstream.json || true
+            exit 1
+          fi
+
+          branch=$(jq -r '.default_branch // empty' upstream.json)
+          if [ -z "$branch" ]; then
+            echo "::error::上游没有返回默认分支，终止。"
+            exit 1
+          fi
+          echo "gone=false" >> "$GITHUB_OUTPUT"
+          echo "default_branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "上游默认分支：$branch"
+
+      - name: 上游已删除 → 停止同步
+        if: steps.upstream.outputs.gone == 'true'
+        run: |
+          {
+            echo "## ⛔ 上游仓库已不存在，同步已停止"
+            echo ""
+            echo "- 上游：\`${UPSTREAM_REPO}\`（API 返回 404，已删除或已不可达）"
+            echo "- 本次没有拉取、没有提交、没有推送任何内容"
+            echo "- 本工作流已被自动停用，后续定时任务不会再空跑"
+            echo ""
+            echo "恢复方式：修改 \`UPSTREAM_REPO\` 后，到 Actions → Sync Upstream → Enable workflow。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          gh api -X PUT \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/${WORKFLOW_FILE}/disable" \
+            && echo "已停用工作流 ${WORKFLOW_FILE}" \
+            || echo "::warning::停用工作流失败（需要 actions:write 权限）。本次仍未同步任何内容，但定时任务还会继续尝试。"
+
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # ---------- 2. 取代码 ----------
+      - name: 检出 fork
+        if: steps.upstream.outputs.gone != 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: 拉取上游
+        if: steps.upstream.outputs.gone != 'true'
+        run: |
+          set -euo pipefail
+          git config user.name  'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --prune --prune-tags --force --tags upstream \
+            '+refs/heads/*:refs/remotes/upstream/*'
+          echo "== 上游分支 =="
+          git for-each-ref --format='%(refname:short) %(objectname:short)' refs/remotes/upstream/
+
+      # ---------- 3. 有没有更新 ----------
+      - name: 判断是否有更新
+        if: steps.upstream.outputs.gone != 'true'
+        id: diff
+        run: |
+          set -euo pipefail
+          B='${{ steps.upstream.outputs.branch }}'
+
+          LOCAL=$(git rev-parse HEAD)
+          REMOTE=$(git rev-parse "upstream/$B")
+          BEHIND=$(git rev-list --count "HEAD..upstream/$B")
+          AHEAD=$(git rev-list --count "upstream/$B..HEAD")
+
+          # 上游分支快照（排除默认分支：它因为带着本工作流文件而天然领先上游）
+          git ls-remote --heads upstream \
+            | awk -v b="$B" '{sub("refs/heads/","",$2); if ($2 != b) print $2"\t"$1}' \
+            | sort > /tmp/up_heads
+          git ls-remote --heads origin \
+            | awk -v b="$B" '{sub("refs/heads/","",$2); if ($2 != b) print $2"\t"$1}' \
+            | sort > /tmp/fk_heads
+          # 上游有、但 fork 里缺失或 SHA 不同的分支
+          awk -F'\t' 'NR==FNR{fk[$1]=$2; next} {if (fk[$1] != $2) print $1}' \
+            /tmp/fk_heads /tmp/up_heads > /tmp/branch_mismatch || true
+
+          # 标签快照：新增 / 移动 / 上游已删但 fork 还在
+          git ls-remote --tags upstream | grep -v '\^{}' \
+            | awk '{sub("refs/tags/","",$2); print $2"\t"$1}' | sort > /tmp/up_tags || true
+          git ls-remote --tags origin | grep -v '\^{}' \
+            | awk '{sub("refs/tags/","",$2); print $2"\t"$1}' | sort > /tmp/fk_tags || true
+          awk -F'\t' 'NR==FNR{fk[$1]=$2; next} {if (fk[$1] != $2) print $1}' \
+            /tmp/fk_tags /tmp/up_tags > /tmp/tag_mismatch || true
+          awk -F'\t' 'NR==FNR{up[$1]=$2; next} {if (!($1 in up)) print $1}' \
+            /tmp/up_tags /tmp/fk_tags > /tmp/tag_stale || true
+
+          NBR=$(grep -c . /tmp/branch_mismatch || true)
+          NTG=$(grep -c . /tmp/tag_mismatch || true)
+          NST=$(grep -c . /tmp/tag_stale || true)
+
+          {
+            echo "local=$LOCAL"
+            echo "remote=$REMOTE"
+            echo "behind=$BEHIND"
+            echo "ahead=$AHEAD"
+            echo "branch_mismatch=$NBR"
+            echo "tag_mismatch=$NTG"
+            echo "tag_stale=$NST"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "默认分支 $B：local=$LOCAL remote=$REMOTE behind=$BEHIND ahead=$AHEAD"
+          echo "其他分支不一致：$NBR；标签不一致：$NTG；上游已删标签：$NST"
+          [ "$NBR" -gt 0 ] && cat /tmp/branch_mismatch || true
+          [ "$NTG" -gt 0 ] && cat /tmp/tag_mismatch || true
+          [ "$NST" -gt 0 ] && cat /tmp/tag_stale || true
+
+          if [ "$BEHIND" -eq 0 ] && [ "$NBR" -eq 0 ] && [ "$NTG" -eq 0 ] && [ "$NST" -eq 0 ]; then
+            echo "has_update=false" >> "$GITHUB_OUTPUT"
+            echo "无更新：上游与 fork 完全一致，跳过同步。"
+          else
+            echo "has_update=true" >> "$GITHUB_OUTPUT"
+            echo "检测到更新，准备同步。"
+          fi
+
+      # ---------- 4. 同步 ----------
+      - name: 合并默认分支
+        if: steps.upstream.outputs.gone != 'true' && steps.diff.outputs.has_update == 'true'
+        run: |
+          set -euo pipefail
+          B='${{ steps.upstream.outputs.branch }}'
+          FORCE='${{ inputs.force_mirror }}'
+          SHORT=$(git rev-parse --short "upstream/$B")
+          WF=".github/workflows/${WORKFLOW_FILE}"
+          cp "$WF" "/tmp/${WORKFLOW_FILE}"
+
+          if [ "${FORCE:-false}" = "true" ]; then
+            echo "force_mirror=true：硬重置到 upstream/$B ($SHORT)"
+            git reset --hard "upstream/$B"
+            if [ ! -f "$WF" ]; then
+              mkdir -p .github/workflows
+              cp "/tmp/${WORKFLOW_FILE}" "$WF"
+              git add "$WF"
+              git commit -m "chore(sync): restore workflow after mirroring ${UPSTREAM_REPO}@${B} ${SHORT}"
+            fi
+          elif git merge --ff-only "upstream/$B"; then
+            echo "fast-forward 到 $SHORT"
+          else
+            echo "fork 侧有独有提交，改用 merge 提交同步。"
+            if ! git merge --no-edit \
+                 -m "chore(sync): merge ${UPSTREAM_REPO}@${B} ${SHORT}" \
+                 "upstream/$B"; then
+              git merge --abort || true
+              if [ -z "$(git merge-base HEAD "upstream/$B" || true)" ]; then
+                echo "::warning::与上游已无共同祖先（上游重写了历史），改为镜像同步并保留工作流文件。"
+                git reset --hard "upstream/$B"
+                mkdir -p .github/workflows
+                cp "/tmp/${WORKFLOW_FILE}" "$WF"
+                git add "$WF"
+                git commit -m "chore(sync): restore workflow after mirroring ${UPSTREAM_REPO}@${B} ${SHORT}"
+              else
+                echo "::error::与上游合并冲突，已中止，fork 未被改动。必要时用 workflow_dispatch 的 force_mirror 强制镜像。"
+                exit 1
+              fi
+            fi
+          fi
+
+      - name: 推送默认分支
+        if: steps.upstream.outputs.gone != 'true' && steps.diff.outputs.has_update == 'true'
+        run: |
+          set -euo pipefail
+          B='${{ steps.upstream.outputs.branch }}'
+          git push origin "HEAD:refs/heads/$B"
+          echo "已推送 $B -> $(git rev-parse --short HEAD)"
+
+      - name: 镜像其他上游分支
+        if: steps.upstream.outputs.gone != 'true' && steps.diff.outputs.has_update == 'true'
+        run: |
+          set -euo pipefail
+          B='${{ steps.upstream.outputs.branch }}'
+          git for-each-ref --format='%(refname:short)' refs/remotes/upstream/ \
+            | sed 's#^upstream/##' \
+            | while read -r br; do
+                if [ -z "$br" ] || [ "$br" = "HEAD" ] || [ "$br" = "$B" ]; then
+                  continue
+                fi
+                echo "镜像分支 $br -> $(git rev-parse --short "upstream/$br")"
+                git push origin "+refs/remotes/upstream/$br:refs/heads/$br"
+              done
+          echo "fork 侧独有的分支（上游没有）保持不动。"
+
+      - name: 镜像标签
+        if: steps.upstream.outputs.gone != 'true' && steps.diff.outputs.has_update == 'true'
+        run: |
+          set -euo pipefail
+          # + 强制更新被上游移动过的标签；--prune 删除上游已删、fork 里还留着的标签
+          git push origin --prune '+refs/tags/*:refs/tags/*' || {
+            echo "::warning::标签推送失败（可能受分支保护规则影响），分支同步不受影响。"
+          }
+
+      # ---------- 5. 汇总 ----------
+      - name: 结果汇总
+        if: always()
+        run: |
+          {
+            echo "## 上游同步结果"
+            echo ""
+            echo "- 上游：\`${UPSTREAM_REPO}\`"
+            echo "- 触发：\`${GITHUB_EVENT_NAME}\`"
+            if [ '${{ steps.upstream.outputs.gone }}' = 'true' ]; then
+              echo "- 结论：**上游已不存在，已停止同步**"
+            elif [ '${{ steps.diff.outputs.has_update }}' = 'false' ]; then
+              echo "- 结论：**无更新，未同步**"
+              echo "- 默认分支：\`${{ steps.diff.outputs.local }}\`（与上游一致）"
+            elif [ '${{ steps.diff.outputs.has_update }}' = 'true' ]; then
+              echo "- 结论：**已同步**"
+              echo "- 同步前：\`${{ steps.diff.outputs.local }}\`"
+              echo "- 上游 HEAD：\`${{ steps.diff.outputs.remote }}\`"
+              echo "- 落后 ${{ steps.diff.outputs.behind }} 个提交 / 领先 ${{ steps.diff.outputs.ahead }} 个提交"
+              echo "- 其他分支不一致：${{ steps.diff.outputs.branch_mismatch }}；标签不一致：${{ steps.diff.outputs.tag_mismatch }}；已删标签：${{ steps.diff.outputs.tag_stale }}"
+            else
+              echo "- 结论：运行未完成（详见日志）"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

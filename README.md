@@ -61,7 +61,7 @@ python3 ung220z.py
 |---|---|---|
 | `zte` | `telnet.gch` → Telnet → `sidbg` 解密 | 用户名 + 密码 |
 | `fiberhome` | `telnetenable.cgi?key=<MAC>` → `admin/Fh@<MAC后6位>` | MAC |
-| `huawei` | 探测 `/cu.html` 与 `/` → 登录 | 可选，不填走默认口令表 |
+| `huawei` | 探测 `/` 与 `/cu.html` → 按账号类型登录；`--audit` 只读枚举菜单 | 用户名 + 密码（默认不猜口令） |
 | `hsan` | HSAN webcmcc 引擎（DH 会话密钥） | 无 |
 | `unknown` | **不处理** | — |
 
@@ -170,8 +170,9 @@ python3 -m ontkit probe -H 192.168.1.1
 # 中兴系（G7615 / UNG853H / 吉比特等）：走 webFac 工厂模式开 Telnet
 python3 -m ontkit zte -H 192.168.1.1 -p 8080 --mode factory --enable-telnet
 
-# 华为系（HS8145X6 / B866-L1 等）
-python3 -m ontkit huawei -H 192.168.1.1
+# 华为系（HS8145X6 / B866-L1 / WO-37 等）
+# 普通账号走 /，超管走 /cu.html；--audit 只读枚举登录后的菜单，不改设置
+python3 -m ontkit huawei -H 192.168.1.1 -u user -P '贴纸密码' --audit
 ```
 
 按型号直接跑：
@@ -179,6 +180,7 @@ python3 -m ontkit huawei -H 192.168.1.1
 ```bash
 python3 models/g7615.py    -H 192.168.1.1 --mode factory
 python3 models/ung853h.py  -H 192.168.1.1 -u user -P '贴纸密码' --extract
+python3 models/hg6201t.py  -H 192.168.1.1 -u useradmin -P '普通用户密码'
 ```
 
 各型号的验证状态见 [ontkit/README.md](ontkit/README.md)：webFac 协议按公开实现移植并已自测，
@@ -194,7 +196,7 @@ python3 models/ung853h.py  -H 192.168.1.1 -u user -P '贴纸密码' --extract
 ```bash
 python3 -m ontkit probe -H 192.168.1.1          # 识别固件家族
 python3 -m ontkit zte   -H 192.168.1.1 -p 8080  # 中兴系（webFac 工厂模式）
-python3 -m ontkit huawei -H 192.168.1.1         # 华为系（ssmp）
+python3 -m ontkit huawei -H 192.168.1.1 -u user -P '贴纸密码' --audit  # 华为系（ssmp）
 ```
 
 ### `telnet.gch` 成功但 23 端口未监听
@@ -291,7 +293,67 @@ python3 models/g7611v2.py -H 192.168.1.1 --mode factory --set-admin 'CMCCAdmin:a
 已知但不处理：`--set-admin` 会修改设备凭据且不可回滚，属于使用者主动行为；`crack_root`
 会调用 `openssl passwd`，口令短暂出现在进程参数里（本机 root 可见）。
 
+## 社区反馈（2026-12 汇总）
+
+**跑通了的（社区实测，未由维护者复现）**
+
+| 机型 | 报告 | 关键点 |
+|---|---|---|
+| 九联 UNG300Z | [#62](https://github.com/Hut-hzf/ung220z-tool/issues/62) | 四川移动，`ung220z.py` 主流程一次跑通；`:80` 是 `.gch`，`:8080` 的 `/webFac` 才是工厂口 |
+| 吉比特/中兴 H5-9 | [#48](https://github.com/Hut-hzf/ung220z-tool/issues/48) | 广东移动 V32.AA1.04，未改代码直接跑通；配置约 498 KB，Telnet 传输截断（PR #45 已修） |
+| TEWA-7100A | [#51](https://github.com/Hut-hzf/ung220z-tool/issues/51) | 已实现（v1.5）：`getObjs/setObjs` 取 Telnet 凭据 → 开 Telnet → 读 `lastgood.xml`；**登录接口未公开，需浏览器 token** |
+| 华为 HN8341N-C（WO-27） | [#39](https://github.com/Hut-hzf/ung220z-tool/issues/39) | 断光纤重置后用默认 `CUAdmin` 登 `/cu.html` 完成改桥接（经验贴，不是取密） |
+
+**已知受阻的（附原因，欢迎继续补日志）**
+
+| 机型 | Issue | 卡在哪 |
+|---|---|---|
+| ZXHN F7615UV3b-G-C | [#71](https://github.com/Hut-hzf/ung220z-tool/issues/71) | 已实现 SHA256 登录与提示（v1.4）；设备已注册，动态超密导致工厂认证仍 401 |
+| ZXHN F610EV9 | [#70](https://github.com/Hut-hzf/ung220z-tool/issues/70) | 80/8080 都是天翼 LuCI 跳转壳，无 `.gch`、无 `webFac`，probe 判 `unknown` |
+| 华为 HN8141N | [#64](https://github.com/Hut-hzf/ung220z-tool/issues/64) | 已实现登录与 probe 修正（v1.4）；普通账号无 Telnet 开关 |
+| T65G | [#50](https://github.com/Hut-hzf/ung220z-tool/issues/50) | `telnet.gch` 404；webFac 握手通过但 `FactoryMode.gch` 恒空 |
+| ZXHN G7611V2 | [#56](https://github.com/Hut-hzf/ung220z-tool/issues/56) | V3.0.6P2T2：已知超密，走工厂模式固化 Telnet 仍失败 |
+| HN8346X6.C1 | [#76](https://github.com/Hut-hzf/ung220z-tool/issues/76) | 华为设备，probe 未命中 ssmp 特征 |
+| 烽火 HG6142A-C | [#46](https://github.com/Hut-hzf/ung220z-tool/issues/46) | 已实现只读 CU 后端（v1.4）；超管口令接口仍未找到 |
+
+ZXHN F7005MV3（[#72](https://github.com/Hut-hzf/ung220z-tool/issues/72) / [#54](https://github.com/Hut-hzf/ung220z-tool/issues/54)）、
+SK-D740（[#41](https://github.com/Hut-hzf/ung220z-tool/issues/41)）、F4000C（[#68](https://github.com/Hut-hzf/ung220z-tool/issues/68)）、
+F1855V2（[#69](https://github.com/Hut-hzf/ung220z-tool/issues/69)）、TEWA-272G（[#75](https://github.com/Hut-hzf/ung220z-tool/issues/75)）
+等也报失败，目前均未适配。
+
 ## 修复记录
+
+### v1.5（2026-12 天邑 TEWA / 移动 HGS）
+
+| 机型 / 问题 | 实现 |
+|---|---|
+| 天邑 TEWA-7100A（issue #51，移动 COGI.V1.0.0） | 新增 `ontkit/tewa.py` + `ontkit tewa` 子命令：`GET /getLogStatus` 探测、`POST /getObjs` 读 `X_CMCC_ServiceManage`（Telnet 用户名/口令）、`POST /setObjs` 按需开 Telnet（默认读完恢复 `TelnetEnable=0`）、Telnet 上 `grep -E 'aucTeleAccount(Name|Password)' /config/work/lastgood.xml` 取超管口令；probe / detect_family 可识别；新增 `models/tewa7100a.py` |
+
+⚠️ **登录接口未公开**：TEWA/HGS 的 Web 登录请求没有出现在任何公开资料里，本工具不自动登录；
+需要先在浏览器用贴纸账号登录，再把 Cookie 里的 `token` 传给 `--token`（或环境变量 `TEWA_TOKEN`）。
+接口字段依据 issue #51 与 52pojie 的 TEWA-7560B 帖子，**未在真机复现**。
+
+### v1.4（2026-12 新机型开发）
+
+| 机型 / 问题 | 实现 |
+|---|---|
+| 华为 e8-c（HN8141N，issue #64） | `login.cgi` 按登录页补 `SubmitType=Login` Cookie；已登录判定加 `/CustomApp/index.asp`；probe 在「80 LuCI + 8080」时用 `GetRandCount.asp` 的 hex token 判华为；`telnet_shell` 端口未开不再裸抛异常；新增 `models/hn8141n.py`（默认 8080） |
+| 烽火联通 CU 平台（HG6142A-C，issue #46） | 新增 `ontkit/fiberhome_cu.py`：`get_login_user` 取 sessionid、`do_login` 用 `sha256(明文)`、`get_username` 读超管账号名、`get_allwan_info` 读 WAN 账号；probe / detect_family 可识别；新增命令 `ontkit fiberhome-cu` 与 `models/hg6142a_c.py` |
+| 中兴 SHA256 登录（F7615UV3b-G-C，issue #71） | `zte_web` 识别 `sha256.min.js` / `UserRandomNum` / `Frm_Loginchecktoken`，按 `sha256(明文+随机数)` 登录；主脚本识别到该页面时明确提示旧流程与 `telnet.gch` 可能失效 |
+
+| 星网锐捷 SG350HXV3 等被误判为 HSAN（issue #66） | `probe` 与 `detect_family` 不再仅凭页面出现 `boaform`/`webcmcc` 字样下结论，改用 `web_gen_dh_key.cgi` 是否返回十六进制 `auc_private` 反校验；不命中则继续按其它特征判断 |
+
+⚠️ 以上内容只做到**报告里给出的能确认的部分**：HN8141N 仅登录、HG6142A-C 仅只读、F7615UV3b-G-C 仅登录与提示；SG350HXV3 只修正了误判，机型本身仍未适配。均未在真机复现。
+
+### v1.3（2026-12 合并社区 PR）
+
+| 问题 | 修复 | 提交者 |
+|---|---|---|
+| Telnet 读大配置被截断（>160 KB 随机缺段） | 读空内核缓冲区 + 只认独占一行的 marker；限制单次读总时长 | [@zyzy811](https://github.com/zyzy811) PR [#45](https://github.com/Hut-hzf/ung220z-tool/pull/45) |
+| 解密文件不存在时仍判成功 | `ls` 的 stderr 也落在 pty 上，改 `test -s ... \&\& echo __OK__` | [@CJstate](https://github.com/CJstate) PR [#61](https://github.com/Hut-hzf/ung220z-tool/pull/61) |
+| 烽火 HG6145D1 判 unknown | 管理口实为 80，`telnetenable.cgi` 的 key 用 br0 MAC（标签 MAC+1），Web 登录走 `/cgi-bin/ajax` | [@Postroggy](https://github.com/Postroggy) PR [#49](https://github.com/Hut-hzf/ung220z-tool/pull/49) |
+| 华为 WO-37 登录失败 / 默认口令触发锁定 | 登录入口按账号类型选；`x.X_HW_Token` 是 40 位十六进制；默认口令表改为显式 `--try-defaults`；新增只读 `--audit` | [@zengyee](https://github.com/zengyee) PR [#59](https://github.com/Hut-hzf/ung220z-tool/pull/59) |
+| 烽火 HG6201T 无支持 | `imagefileupdate.cgi` U 盘备份 → FTP 下载 → tar/Base64 取超管与 Telnet 口令 | [@Steve5wutongyu6](https://github.com/Steve5wutongyu6) PR [#73](https://github.com/Hut-hzf/ung220z-tool/pull/73) |
 
 ### v1.2
 
@@ -329,7 +391,21 @@ python3 models/g7611v2.py -H 192.168.1.1 --mode factory --set-admin 'CMCCAdmin:a
   同时补上了异常清理、口令边界处理、日志脱敏等改进。原始补丁见
   [PR #6](https://github.com/Hut-hzf/ung220z-tool/pull/6)。
 
+- [@zyzy811](https://github.com/zyzy811) —— PR [#45](https://github.com/Hut-hzf/ung220z-tool/pull/45)：
+  修复 Telnet 读取大配置时的截断（#48 里 498 KB 配置只到 160 KB 就是它），并补上读循环超时上限。
+- [@CJstate](https://github.com/CJstate) —— PR [#61](https://github.com/Hut-hzf/ung220z-tool/pull/61)：
+  解密文件缺失时不再误判成功，附离线自测。
+- [@Postroggy](https://github.com/Postroggy) —— PR [#49](https://github.com/Hut-hzf/ung220z-tool/pull/49)：
+  支持烽火 HG6145D1（80 端口、br0 MAC），并修正 probe 把烽火误判成中兴的问题。
+- [@zengyee](https://github.com/zengyee) —— PR [#59](https://github.com/Hut-hzf/ung220z-tool/pull/59)：
+  修正华为 WO-37 的登录流程（入口选择、40 位十六进制 token、Cookie 校验），并新增只读 `--audit`。
+- [@Steve5wutongyu6](https://github.com/Steve5wutongyu6) —— PR [#73](https://github.com/Hut-hzf/ung220z-tool/pull/73)：
+  新增烽火 HG6201T 支持（U 盘备份 → FTP 下载 → 取超管与 Telnet 口令）。
+
 **问题反馈**
+
+- [@elaimoe](https://github.com/elaimoe) —— [issue #51](https://github.com/Hut-hzf/ung220z-tool/issues/51)：
+  分享了 TEWA-7100A 的 `/getObjs` / `/setObjs` 取 Telnet 凭据并读 `lastgood.xml` 取超管的完整路径，促成了 v1.5 的 TEWA/HGS 支持。
 
 - [@YousCheng040727](https://github.com/YousCheng040727) —— [issue #7](https://github.com/Hut-hzf/ung220z-tool/issues/7)：
   首个报告 `telnet.gch` 返回 404 的案例，直接促成了「固件指纹识别 + 分家族建议」这组功能。
@@ -346,12 +422,17 @@ python3 models/g7611v2.py -H 192.168.1.1 --mode factory --set-admin 'CMCCAdmin:a
 
 ## 机型兼容性
 
-> **只有 UNG220Z 是作者真机验证的。** 其余型号来自社区公开案例或 issue 日志，
+> **UNG220Z 与 HG6201T 经过真机验证。** 其余型号来自社区公开案例或 issue 日志，
 > 标注 📄 表示「有别人的成功记录，但我没有复现」。
 
 | 型号 | 状态 | 关键方法 | 来源 |
 |---|---|---|---|
 | UNG220Z | ✅ 真机验证 | `telnet.gch` → 越权读账号 → `sidbg` 解密 | 本项目实测 |
+| HN8141N | ⚠️ 部分（仅登录） | 华为 e8-c，原生界面在 **8080**（80 是电信 LuCI 门户）；普通账号可登录，未找到开 Telnet 入口 | [issue #64](https://github.com/Hut-hzf/ung220z-tool/issues/64) |
+| HG6142A-C | ⚠️ 部分（只读） | 烽火联通 `/cgi-bin/ajax` 后端：`sha256` 登录后可读超管账号名与 WAN 表；未找到超管口令接口 | [issue #46](https://github.com/Hut-hzf/ung220z-tool/issues/46) |
+| UNG300Z | 📄 社区实测 | 九联/四川移动：与 UNG220Z 同流程，`telnet.gch` → Web 读 `DevAuthInfo` | [issue #62](https://github.com/Hut-hzf/ung220z-tool/issues/62) |
+| TEWA-7100A | ⚠️ 需浏览器 token | 天邑/移动 HGS：`/getObjs` 读 Telnet 凭据 → 开 Telnet → `grep lastgood.xml` 取 `aucTeleAccount*`；**登录接口未公开** | [issue #51](https://github.com/Hut-hzf/ung220z-tool/issues/51) |
+| H5-9 | 📄 社区实测 | 吉比特/中兴，广东移动 V32.AA1.04：主流程直接跑通；8080 无 webFac，别用工厂模式 | [issue #48](https://github.com/Hut-hzf/ung220z-tool/issues/48) |
 | UNG953h1-S | 📄 公开案例 | Telnet 默认 `useradmin/useradmin`；配置解密用 `lastgood.xml` | [cnblogs](https://www.cnblogs.com/Prego/p/22631311) |
 | HG6042A1 | 📄 公开案例 | **烽火**：`/cgi-bin/telnetenable.cgi?telnetenable=1&key=<MAC>`，登录 `admin/Fh@<MAC后6位>`，`load_cli factory` → `show admin_pwd` | [阿凡博客](https://blog.iafan.com/post-6.html) |
 | GM232 | 📄 公开案例 | `telnet.gch` **必须把 `%` 编码成 `%25`**；Telnet 口令在 `config.bin` 备份里（RouterPassView 搜 `TS_UPwd`） | [萝卜头论坛](https://bbs.luobotou.org/forum.php?mod=viewthread&tid=49623) |
@@ -362,6 +443,8 @@ python3 models/g7611v2.py -H 192.168.1.1 --mode factory --set-admin 'CMCCAdmin:a
 | ZXHN G7611V2 | ⚠️ 未验证 | 中兴 FTTR | `models/g7611v2.py` |
 | GS3202 | ⚠️ 未验证 | 中兴 + 吉比特（移动） | `models/gs3202.py` |
 | 烽火 HG6543C1 | 📄 公开案例 | 烽火，`telnetenable.cgi?key=<MAC>` | `models/hg6543c1.py` |
+| 烽火 HG6145D1 | ✅ 真机验证 | 烽火，`telnetenable.cgi`（**80 端口**，key 用 **br0 = 标签 MAC +1**）→ `admin/Fh@<后6位>` → `show admin_pwd` | `models/hg6145d1.py` |
+| 烽火 HG6201T | ✅ 真机验证 | `imagefileupdate.cgi` U 盘备份 → FTP 下载 → 解 tar/Base64 取超管与 Telnet 口令 | `models/hg6201t.py` |
 | 九联 UNG953H-S | 📄 公开案例 | HSAN webcmcc，DH 会话密钥 | `models/ung953h_s.py` |
 | 创维 DT741-csf | ❌ 未知 | 家族未确认，先 probe | `models/dt741_csf.py` |
 | 联通 SG631V | ❌ 未知 | 无公开资料，先 probe | `models/sg631v.py` |
@@ -380,11 +463,34 @@ http://192.168.1.1/usr=CMCCAdmin&psw=aDm8H%25MdA&cmd=1&telnet.gch
 
 ```bash
 python3 -m ontkit fiberhome -H 192.168.1.1 -m AA:BB:CC:DD:EE:FF
-# 或
+# 或按型号
 python3 models/hg6042a1.py -H 192.168.1.1 -m AA:BB:CC:DD:EE:FF
+python3 models/hg6145d1.py -H 192.168.1.1 -m AA:BB:CC:DD:EE:FF
 ```
 
 流程：用 MAC 开 Telnet → `admin/Fh@<MAC后6位>` 登录 → `load_cli factory` → `show admin_pwd`。
+
+`enable_telnet()` 会把 **80 与 8080** 都试一遍，并把 **标签 MAC / +1 / -1** 三个候选都试一遍，
+命中即停，最后打印实际生效的 `port` 与 `key`：
+
+```
+[..] HTTP   :80   /cgi-bin/telnetenable.cgi?telnetenable=1&key=AAAA...00 → 200 未开启
+[..] HTTP   :8080 /cgi-bin/telnetenable.cgi?telnetenable=1&key=AAAA...00 → 200 未开启
+[..] HTTP   :80   /cgi-bin/telnetenable.cgi?telnetenable=1&key=AAAA...01 → 200 开启成功
+[..] DATA   Telnet 已开启  port=80  key=AAAA...01
+```
+
+判定成功**只看页面里的 `if( '1' == '1' )`**，HTTP 200 不代表成功——失败同样回 200，这点很容易被坑。
+
+### 烽火 HG6145D1（移动定制）踩坑记录
+
+| 现象 | 原因 |
+|---|---|
+| `telnetenable.cgi` 在 8080 上 404 | HG6145D1 的 thttpd 在 **80**；8080 是 Jetty 的另一个 JSON 服务 |
+| 用标签 MAC 开 Telnet 回 `'0'` | key 要的是 **br0（LAN 口）MAC**，通常是标签 MAC 的 **+1**；`show all` 里 `onu_mac` 与 `br0_mac` 差 1 |
+| `ontkit probe` 把设备判成 `zte` | 8080 上的 Jetty 对任意路径都回 `200 no_cmd_match`，旧版据此误判成 webFac。已修：应答为 `no_cmd_match` 时不计入 `zte-factory` |
+| 脚本登录 `/cgi-bin/ajax` 报 502 | 该 CGI 只吃 HTTP/1.0；HTTP/1.1 keep-alive 会 502。浏览器登录不受影响，脚本用 `curl --http1.0` 或 `Connection: close` |
+| `show admin_pwd` 与 Web 登录口令是否一致 | 一致：`telecomadmin` + `show admin_pwd` 的值，可回灌 `/cgi-bin/ajax` 的 `ajaxmethod=do_login`（密码 base64）验证，返回 `login_result:0` |
 
 ### GM232 这类「Telnet 选项时有时无」的机型
 

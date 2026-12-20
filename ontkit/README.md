@@ -10,6 +10,11 @@
 | 吉比特 H3-2 | 吉比特 | ZTE 系 | 80 | `.gch` + `sendcmd` | 推断，待真机验证 |
 | 中兴 ZXHN G7615 | 中兴 | ZTE 系 | 8080 | `webFac` 工厂模式 | 协议已按公开实现移植 |
 | 烽火 HG6042A1 / HG6543C1 | 烽火 | FiberHome | 8080 | `telnetenable.cgi?key=<MAC>` | 有公开案例，未复现 |
+| 烽火 HG6145D1 | 烽火（移动定制） | FiberHome | 80 | `telnetenable.cgi?key=<br0 MAC>` | ✅ 真机验证 |
+| 烽火 HG6201T | 烽火 | FiberHome | 8080 | USB 配置备份 → FTP 下载 | 真机验证 |
+| 烽火 HG6142A-C | 烽火（联通） | FiberHome CU | 80 | `/cgi-bin/ajax` + sha256 登录，只读 | 按 issue #46 实现，未复现 |
+| 华为 HN8141N | 华为（e8-c） | Huawei | 8080 | `/asp/GetRandCount.asp` + Cookie 头登录 | 按 issue #64 实现，未复现 |
+| 天邑 TEWA-7100A | 天邑（移动） | TEWA HGS | 80 | `/getObjs` / `/setObjs` + `lastgood.xml`（需浏览器 token） | 按 issue #51 实现，未复现 |
 | 中兴 F7615UV3b / F673AV9a / F650 / G7611V2 / GS3202 | 中兴 | ZTE | 8080 | `webFac` 工厂模式 | 未验证 |
 | 九联 UNG953H-S | 九联 | HSAN webcmcc | 80 | `web_gen_dh_key.cgi` 会话密钥 | 有公开脚本（PR #8） |
 | 华为 HS8145X6 | 华为 | 华为 ssmp | 80 | Web 登录 → 开 Telnet | 实验性 |
@@ -26,8 +31,8 @@ python3 -m ontkit probe -H 192.168.1.1
 # 2) 中兴系：开 Telnet + 提凭据
 python3 -m ontkit zte -H 192.168.1.1 -p 8080 --mode factory --enable-telnet
 
-# 3) 华为系
-python3 -m ontkit huawei -H 192.168.1.1
+# 3) 华为系（普通账号走 /，超管走 /cu.html；--audit 只读枚举菜单）
+python3 -m ontkit huawei -H 192.168.1.1 -u user -P '背面贴纸密码' --audit
 ```
 
 按型号直接跑（入口脚本会自动补默认端口）：
@@ -38,6 +43,7 @@ python3 models/h3_2.py     -H 192.168.1.1 -u user -P '背面贴纸密码' --extr
 python3 models/g7615.py    -H 192.168.1.1 --mode factory --enable-telnet
 python3 models/hs8145x6.py -H 192.168.1.1
 python3 models/b866l1.py   -H 192.168.1.1
+python3 models/hg6201t.py  -H 192.168.1.1 -u useradmin -P '普通用户密码'
 ```
 
 ## 中兴系原理
@@ -117,17 +123,24 @@ sidbg 1 DB decry /userconfig/cfg/db_user_cfg.xml
 
 ## 华为（ssmp / CtcApp）流程
 
-依据 issue #18 的实测（联通 WO-27s）：
+依据 issue #18 的实测（联通 WO-27s）与 WO-37 / OptiXstar V175 实测：
 
 ```bash
-python3 -m ontkit huawei -H 192.168.1.1
+python3 -m ontkit huawei -H 192.168.1.1 -u user -P '背面贴纸密码' --audit
 ```
 
-1. 探测入口：`/cu.html`（管理员）vs `/`（用户），看页面文案
+1. 入口按**账号类型**选：普通账号 `/`，超管 `/cu.html`。
+   WO-37 的 `/` 与 `/cu.html` 返回同一张合并登录页，按页面特征猜会永远选错。
 2. `POST /asp/GetRandCount.asp` 取 token
 3. `POST /login.cgi`：`UserName` + `PassWord=base64(明文)` + `x.X_HW_Token`
-4. 用 `/CtcApp/preindex.asp` 是否可读判断成败（不能看 login.cgi 响应）
-5. 联通默认：`CUAdmin / CUAdmin` @ `/cu.html`
+4. 用 `/index.asp`、`/frame.asp` 是否可读判断成败；
+   `/CtcApp/preindex.asp` 与 `/html/ssmp/common/status.asp` 在 WO-37 已登录时仍返回 403，
+   不能用来判定。
+5. 联通默认：`CUAdmin / CUAdmin` @ `/cu.html`。默认口令表只在 `--try-defaults`
+   时尝试（WO-37 失败 3 次即锁定）。
+
+`--audit` 会读取 `frame.asp` 的 `menuArray`，逐页 GET 并报告状态码/控件数，
+不提交任何表单，也不开启 Telnet。
 
 ## 烽火（FiberHome）流程
 
@@ -137,10 +150,21 @@ python3 -m ontkit huawei -H 192.168.1.1
 python3 -m ontkit fiberhome -H 192.168.1.1 -m AA:BB:CC:DD:EE:FF
 ```
 
-1. `GET http://<ip>:8080/cgi-bin/telnetenable.cgi?telnetenable=1&key=<MAC大写12位>`
-2. Telnet：`admin` / `Fh@<MAC 后六位大写>`
+1. `GET http://<ip>/cgi-bin/telnetenable.cgi?telnetenable=1&key=<MAC大写12位>`
+   —— `enable_telnet()` 会自动在 **80 / 8080** 之间试，并对 **标签 MAC、+1、-1** 三个候选各试一遍；
+   成功判定只看页面里的 `if( '1' == '1' )`，HTTP 200 不代表成功
+2. Telnet：`admin` / `Fh@<开启成功那个 MAC 的后六位大写>`
 3. `load_cli factory` → `show admin_name` / `show admin_pwd`
 4. 需要 su 时：`root` / `hg2x0`（部分固件）
+
+HG6145D1（移动定制，RP0301）实测差异：
+
+| 项 | 老机型（HG6042A1/HG6543C1） | HG6145D1 |
+|---|---|---|
+| 管理页端口 | 8080 | **80**（8080 是 Jetty 的另一个 JSON 服务，对任意路径回 `no_cmd_match`） |
+| telnetenable 的 key | 标签 MAC | **br0 MAC = 标签 MAC +1**（`show all` 里 `onu_mac` 与 `br0_mac` 差 1） |
+| Web 登录 | — | `POST /cgi-bin/ajax`（`ajaxmethod=do_login`，密码 base64，带 `sessionid`），**只吃 HTTP/1.0** |
+| 权限账户 | — | Web 超管 `telecomadmin`；普通用户 `user`（口令印在设备标签） |
 
 ## 其他机型的公开案例
 
@@ -148,3 +172,16 @@ python3 -m ontkit fiberhome -H 192.168.1.1 -m AA:BB:CC:DD:EE:FF
 |---|---|---|
 | 九联 UNG953h1-S | Telnet 默认 `useradmin/useradmin`；超密在加密的 `lastgood.xml` | [cnblogs](https://www.cnblogs.com/Prego/p/22631311) |
 | 移动 GM232 | `telnet.gch` 中 `%` 必须写成 `%25`；Telnet 口令在 `config.bin`（RouterPassView 搜 `TS_UPwd`） | [萝卜头论坛](https://bbs.luobotou.org/forum.php?mod=viewthread&tid=49623) |
+
+```bash
+# 烽火联通 CU 平台（/cgi-bin/ajax 后端，只读）
+python3 -m ontkit fiberhome-cu -H 192.168.1.1 -u user -P '贴纸密码'
+
+# 华为 e8-c（原生界面在 8080）
+python3 -m ontkit huawei -H 192.168.1.1 -p 8080 -u useradmin -P '贴纸密码'
+```
+
+```bash
+# 天邑 TEWA / 移动 HGS：先浏览器登录取 token，再读超管口令
+python3 -m ontkit tewa -H 192.168.1.1 --token <浏览器 Cookie 里的 token> --enable-telnet
+```

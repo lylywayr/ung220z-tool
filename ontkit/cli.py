@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """命令行入口：probe / zte / huawei。"""
 import argparse
+import getpass
 import os
 import re
 import socket
@@ -49,38 +50,133 @@ def cmd_probe(a):
         if "getpage.gch" in low or "frm_logintoken" in low:
             verdict.append("zte(.gch)")
             log("DATA", "  特征：中兴 .gch 框架")
-        if "ssmp" in low:
+        if "ssmp" in low or "cu.html" in low or "getrandcount" in low:
             verdict.append("huawei(ssmp)")
-            log("DATA", "  特征：华为 ssmp 框架")
+            log("DATA", "  特征：华为 ssmp / 联通 CU 登录页")
         if "unionman" in low:
             verdict.append("unionman")
         if "fiberhome" in low or "fhdata" in low:
             verdict.append("fiberhome")
+            log("DATA", "  特征：烽火（页面自带 fiberhome/fhdata 字样）")
+        elif ("get_factory_mode" in low or "login_cm.html" in low
+              or "util_global_vars.js" in low):
+            verdict.append("fiberhome")
+            log("DATA", "  特征：烽火 thttpd + cgi-bin/ajax 框架（首页只有 get_factory_mode 跳转）")
         if "cgi-bin/luci" in low or "luci-static" in low:
             verdict.append("luci")
             log("DATA", "  特征：LuCI（电信天翼网关常见，原生界面多在 8080）")
         if "mini web server" in low and "zte" in low:
             verdict.append("zte(mini)")
             log("DATA", "  特征：中兴 Mini web server（可能无 telnet.gch）")
+        if "boaform" in low or "webcmcc" in low:
+            hit = False
+            try:
+                import ung953h1
+                hit = ung953h1.probe(a.host, timeout=5)
+            except Exception:
+                pass
+            if hit:
+                verdict.append("hsan")
+                log("DATA", "  特征：九联 HSAN webcmcc（web_gen_dh_key.cgi 返回 auc_private）")
+            else:
+                log("DATA", "  页面含 boaform/webcmcc 字样，但 web_gen_dh_key.cgi 无 auc_private，"
+                            "不是 HSAN（issue #66 的误判）")
+        # 天邑 TEWA / 移动 HGS：GET /getLogStatus 返回 login/isAdmin 字段
+        if port == 80:
+            try:
+                from . import tewa
+                if tewa.probe_status(a.host, 80):
+                    verdict.append("tewa")
+                    log("DATA", "  特征：天邑 TEWA / 移动 HGS（/getObjs、/getLogStatus）")
+            except Exception:
+                pass
+
+        # 烽火联通 CU 平台：/cgi-bin/ajax?ajaxmethod=get_login_user 返回 sessionid + ModelName
+        if port == 80:
+            try:
+                from . import fiberhome_cu
+                hit, model, _sid = fiberhome_cu.probe_ajax(a.host, 80)
+                if hit:
+                    verdict.append("fiberhome-cu")
+                    log("DATA", "  特征：烽火联通 CU 平台（/cgi-bin/ajax，ModelName=%s）"
+                        % (model or "?"))
+            except Exception:
+                pass
+
         try:
             wf, wst = h.post("/webFac", "SendSq.gch", raw=False)
-            log("DATA", "  /webFac → %s" % wst)
-            if wst in (200, 400):
-                verdict.append("zte-factory")
+            wf = (wf or "").strip()
+            # 有些固件的 8080 上是通用 JSON 服务（Jetty 等），对任意路径都回 200
+            # + no_cmd_match，不能据此判定成 webFac 协议。
+            if wf == "no_cmd_match" or wf.startswith("no_cmd"):
+                log("DATA", "  /webFac → %s（通用 JSON 应答，非 webFac 协议）" % wst)
+            else:
+                log("DATA", "  /webFac → %s" % wst)
+                if wst in (200, 400):
+                    verdict.append("zte-factory")
         except Exception:
             pass
 
     family = "unknown"
-    if any("zte" in v for v in verdict):
+    # 烽火的页面特征比「8080 上有 JSON 服务」这类弱信号可靠，优先判烽火
+    if "fiberhome-cu" in verdict:
+        family = "fiberhome_cu"      # 注意：不能用子串匹配，否则会被算成 fiberhome
+    elif any("fiberhome" in v for v in verdict):
+        family = "fiberhome"
+    elif any("zte" in v for v in verdict):
         family = "zte"
     elif any("huawei" in v for v in verdict):
         family = "huawei"
-    elif any("fiberhome" in v for v in verdict):
-        family = "fiberhome"
+    elif any("hsan" in v for v in verdict):
+        family = "hsan"
+    elif any(v == "tewa" for v in verdict):
+        family = "tewa"
     log("INFO", "判定家族：%s" % family)
+
+    _e8c_cache = {}
+
+    def _e8c_token():
+        """8080 是否为华为 e8-c 原生界面（/asp/GetRandCount.asp 返回十六进制 token）。"""
+        if "v" in _e8c_cache:
+            return _e8c_cache["v"]
+        hit = False
+        if 8080 in found:
+            try:
+                from . import huawei
+                hw = huawei.HuaweiWeb(a.host, 8080)
+                body, st = hw.http.post("/asp/GetRandCount.asp", b"")
+                tok = re.sub(r"\s+", "", (body or "").lstrip("\ufeff"))
+                hit = st == 200 and bool(re.fullmatch(r"[0-9A-Fa-f]{8,256}", tok or ""))
+            except Exception:
+                hit = False
+        _e8c_cache["v"] = hit
+        return hit
+
+    if "tewa" in verdict:
+        log("HINT", "天邑 TEWA / 移动 HGS 平台：先在浏览器用贴纸账号登录，")
+        log("HINT", "  F12 → Application/存储 → Cookies → 复制 token，然后：")
+        log("HINT", "  python3 -m ontkit tewa -H %s --token <token> --enable-telnet" % a.host)
+        return 0
+    if "hsan" in verdict:
+        log("HINT", "九联 HSAN webcmcc：")
+        log("HINT", "  python3 ung953h1.py -i %s" % a.host)
+        return 0
+    if "fiberhome-cu" in verdict:
+        log("HINT", "这是烽火联通 CU 平台（/cgi-bin/ajax 后端），与 telnetenable.cgi 那套不同：")
+        log("HINT", "  python3 -m ontkit fiberhome-cu -H %s -u user -P '贴纸密码'" % a.host)
+        return 0
     if "luci" in verdict:
-        log("HINT", "这是电信天翼网关的 LuCI 界面，中兴原生界面通常在 :8080：")
-        log("HINT", "  python3 -m ontkit zte -H %s -p 8080 -u useradmin" % a.host)
+        # 80 是电信门户壳时，8080 可能是华为 e8-c（issue #64）
+        if _e8c_token():
+            log("HINT", "80 是电信门户壳，8080 是华为 e8-c 原生界面（issue #64）：")
+            log("HINT", "  python3 -m ontkit huawei -H %s -p 8080 -u useradmin" % a.host)
+        else:
+            log("HINT", "这是电信天翼网关的 LuCI 界面，中兴原生界面通常在 :8080：")
+            log("HINT", "  python3 -m ontkit zte -H %s -p 8080 -u useradmin" % a.host)
+        return 0
+    if family == "huawei" and _e8c_token():
+        log("HINT", "华为 e8-c 原生界面在 8080（issue #64）：")
+        log("HINT", "  python3 -m ontkit huawei -H %s -p 8080 -u useradmin" % a.host)
         return 0
     if "zte(mini)" in verdict and family == "unknown":
         log("WARN", "中兴 Mini web server 但没有 .gch 特征，可能是不带 telnet.gch 的定制固件")
@@ -171,6 +267,81 @@ def cmd_fiberhome(a):
     return 4
 
 
+# ─────────────────────────── fiberhome-cu ───────────────────────────
+def cmd_fiberhome_cu(a):
+    """烽火联通 CU 平台（/cgi-bin/ajax 后端，issue #46）。"""
+    from . import fiberhome_cu
+
+    password = a.password
+    if not password:
+        if sys.stdin.isatty():
+            password = getpass.getpass("Web 密码: ")
+        else:
+            password = input("Web 密码: ").rstrip("\r\n")
+    c = fiberhome_cu.CuAjax(a.host, a.port)
+    try:
+        res = c.run(a.user, password)
+    except Exception as e:
+        log("WARN", "%s: %s" % (e.__class__.__name__, e))
+        return 1
+    if not res.get("ok"):
+        return 4 if res.get("reason") == "login_failed" else 3
+    return 0
+
+
+# ─────────────────────────── tewa ───────────────────────────
+def cmd_tewa(a):
+    """天邑 TEWA / 移动 HGS：getObjs 取 Telnet 凭据 → 开 Telnet → 读 lastgood。"""
+    from . import tewa
+
+    token = (a.token or os.environ.get("TEWA_TOKEN", "")).strip()
+    if not token:
+        log("ERROR", "缺少 token：TEWA/HGS 的登录接口未公开，需先在浏览器登录")
+        log("HINT", "F12 → Application/存储 → Cookies → 复制 token 的值，再传给 --token")
+        return 1
+
+    res = tewa.extract(
+        a.host, token, port=a.port,
+        enable_telnet=a.enable_telnet, restore=not a.no_restore,
+        telnet_port=a.telnet_port, timeout=a.timeout)
+    if res.get("ok"):
+        return 0
+    reason = res.get("reason", "")
+    if reason == "not_logged_in":
+        return 4
+    if reason in ("telnet_disabled", "telnet_login_failed", "set_telnet_failed"):
+        return 3
+    return 1
+
+
+# ─────────────────────────── hg6201t ───────────────────────────
+def cmd_hg6201t(a):
+    from . import fiberhome_hg6201t
+
+    password = a.password
+    if not password:
+        if sys.stdin.isatty():
+            password = getpass.getpass("useradmin 密码: ")
+        else:
+            password = input("useradmin 密码: ").rstrip("\r\n")
+    fh = fiberhome_hg6201t.HG6201T(a.host, a.port, timeout=a.timeout,
+                                   ftp_port=a.ftp_port, telnet_port=a.telnet_port)
+    try:
+        creds = fh.run(a.user, password, choice=a.backup_choice,
+                       enable_telnet=a.enable_telnet)
+    except fiberhome_hg6201t.AuthError as e:
+        log("WARN", "%s" % e)
+        return 4
+    except Exception as e:
+        log("WARN", "%s: %s" % (e.__class__.__name__, e))
+        return 1
+    if not creds:
+        return 4
+    log("DATA", "超管账号 %s / %s" % (creds["super_user"], creds["super_pwd"]))
+    log("DATA", "Telnet 账号 %s / %s" % (creds["telnet_user"], creds["telnet_pwd"]))
+    return 0
+
+
 # ─────────────────────────── huawei ───────────────────────────
 def cmd_huawei(a):
     from . import huawei
@@ -178,7 +349,7 @@ def cmd_huawei(a):
     log("INFO", "华为系流程  目标 %s:%d" % (a.host, a.port))
     w = huawei.HuaweiWeb(a.host, a.port)
     w.fingerprint()
-    entry, kind = w.detect_entry()
+    entry, kind = w.detect_entry(a.user)
 
     got = None
     if a.user and a.password:
@@ -191,14 +362,22 @@ def cmd_huawei(a):
                 entry = other
         if res == "ok":
             got = (a.user, a.password, entry)
-    if not got and a.mode in ("web", "both"):
+
+    if not got and a.try_defaults:
         got = w.try_default_accounts()
     if not got:
         log("WARN", "Web 未登录成功，后续步骤可能受限")
         log("HINT", "联通系超管入口是 http://%s/cu.html（/ 是普通用户页），默认 CUAdmin/CUAdmin" % a.host)
-        log("HINT", "若超管口令被改且设备未注册，可用普通账号执行「恢复默认配置」回到出厂口令")
+        log("HINT", "普通账号请显式指定 -u user -P '密码'；默认口令不会自动尝试（避免触发锁定）")
+        if not a.password:
+            log("HINT", "确认账号后可用 --try-defaults 显式尝试默认口令表")
+    else:
+        log("DATA", "可用账号 %s / %s（入口 %s）" % got)
 
-    if a.mode in ("web", "both"):
+    if a.audit:
+        _print_audit(w.audit())
+
+    if a.enable_telnet:
         w.enable_telnet()
 
     if a.mode in ("telnet", "both"):
@@ -210,6 +389,17 @@ def cmd_huawei(a):
             log("WARN", "Telnet 未开放或凭据不符")
             print(huawei.SU_HINT)
     return 0
+
+
+def _print_audit(info):
+    log("DATA", "登录状态：%s（入口 %s）" % (
+        "已登录" if info.get("authenticated") else "未登录", info.get("entry") or "-"))
+    menu = info.get("menu") or []
+    log("DATA", "菜单 %d 项" % len(menu))
+    for p in info.get("pages") or []:
+        log("DATA", "  %-24s %s %6d 字节  控件=%d  %s" % (
+            p.get("name", "")[:24], p.get("status", 0), p.get("size", 0),
+            p.get("controls", 0), p.get("url", "")))
 
 
 def _local_macs():
@@ -288,12 +478,56 @@ def main(argv=None):
     fh.add_argument("-m", "--mac", default=None, help="设备 MAC，省略则交互输入")
     fh.set_defaults(func=cmd_fiberhome)
 
+    hg = sub.add_parser("hg6201t", help="烽火 HG6201T：USB 配置备份取超管与 Telnet 口令")
+    hg.add_argument("-H", "--host", required=True)
+    hg.add_argument("-p", "--port", type=int, default=8080)
+    hg.add_argument("-u", "--user", default="useradmin", help="Web 普通账号")
+    hg.add_argument("-P", "--password", default="", help="Web 密码")
+    hg.add_argument("--timeout", type=float, default=15.0)
+    hg.add_argument("--ftp-port", type=int, default=21)
+    hg.add_argument("--telnet-port", type=int, default=23)
+    hg.add_argument("--enable-telnet", action="store_true", help="口令读取后开启 Telnet 并校验")
+    bg = hg.add_mutually_exclusive_group()
+    bg.add_argument("--reuse-backup", dest="backup_choice", action="store_const",
+                    const="download", help="U 盘已有备份时直接下载")
+    bg.add_argument("--refresh-backup", dest="backup_choice", action="store_const",
+                    const="renew", help="U 盘已有备份时删除并重新备份")
+    hg.set_defaults(func=cmd_hg6201t)
+
+    cu = sub.add_parser("fiberhome-cu",
+                        help="烽火联通 CU 平台（/cgi-bin/ajax 后端）：登录并只读读取超管账号名与 WAN 账号")
+    cu.add_argument("-H", "--host", required=True)
+    cu.add_argument("-p", "--port", type=int, default=80)
+    cu.add_argument("-u", "--user", default="user", help="Web 普通账号")
+    cu.add_argument("-P", "--password", default="", help="Web 密码")
+    cu.set_defaults(func=cmd_fiberhome_cu)
+
+    tw = sub.add_parser("tewa",
+                        help="天邑 TEWA / 移动 HGS：getObjs 取 Telnet 凭据、开启 Telnet 并读取超管口令")
+    tw.add_argument("-H", "--host", required=True)
+    tw.add_argument("-p", "--port", type=int, default=80)
+    tw.add_argument("--token", default="",
+                    help="浏览器 Cookie 里的 token（未登录接口未公开；也可用环境变量 TEWA_TOKEN）")
+    tw.add_argument("--enable-telnet", action="store_true",
+                    help="Telnet 关闭时写入 TelnetEnable=1（默认只读）")
+    tw.add_argument("--no-restore", action="store_true",
+                    help="读完后不恢复 TelnetEnable=0（默认恢复）")
+    tw.add_argument("--telnet-port", type=int, default=23)
+    tw.add_argument("--timeout", type=float, default=8.0)
+    tw.set_defaults(func=cmd_tewa)
+
     h = sub.add_parser("huawei", help="华为系：登录 / 开 Telnet / shell")
     h.add_argument("-H", "--host", required=True)
     h.add_argument("-p", "--port", type=int, default=80)
     h.add_argument("-u", "--user", default=None)
     h.add_argument("-P", "--password", default=None)
     h.add_argument("--mode", choices=["web", "telnet", "both"], default="both")
+    h.add_argument("--audit", action="store_true",
+                   help="只读枚举登录后的菜单与页面，不修改设备设置")
+    h.add_argument("--try-defaults", action="store_true",
+                   help="显式尝试默认口令表（每账号 1 次；部分设备 3 次失败即锁定）")
+    h.add_argument("--enable-telnet", action="store_true",
+                   help="尝试开启 Telnet（会写入设备配置，默认不做）")
     h.set_defaults(func=cmd_huawei)
 
     a = ap.parse_args(argv)
